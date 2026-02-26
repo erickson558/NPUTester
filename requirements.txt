@@ -1,0 +1,4 @@
+numpy>=2.0.0
+openvino>=2025.0.0
+pyinstaller>=6.19.0
+

@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import logging
+import queue
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+
+from backend.config import EngineEvent, StressConfig, StressMetrics
+from backend.npu_engine import NPUStressEngine
+
+
+class NPUTesterApp(tk.Tk):
+    def __init__(self, logger: logging.Logger, base_dir: Path) -> None:
+        super().__init__()
+        self.title("NPU Tester")
+        self.geometry("760x560")
+        self.minsize(720, 500)
+
+        icon_path = base_dir / "npu.ico"
+        if icon_path.exists():
+            try:
+                self.iconbitmap(default=str(icon_path))
+            except tk.TclError:
+                logger.warning("No se pudo aplicar el icono de ventana.")
+
+        self._logger = logger
+        self._engine = NPUStressEngine(logger)
+        self._queue: queue.Queue[tuple[str, StressMetrics | EngineEvent]] = queue.Queue()
+
+        self.device_var = tk.StringVar(value="NPU")
+        self.openvino_var = tk.BooleanVar(value=True)
+        self.batch_var = tk.StringVar(value="8")
+        self.feature_var = tk.StringVar(value="1024")
+        self.layers_var = tk.StringVar(value="8")
+        self.duration_var = tk.StringVar(value="0")
+
+        self.status_var = tk.StringVar(value="Listo")
+        self.iterations_var = tk.StringVar(value="0")
+        self.throughput_var = tk.StringVar(value="0.00 ops/s")
+        self.latency_var = tk.StringVar(value="0.00 ms")
+        self.elapsed_var = tk.StringVar(value="0.00 s")
+
+        self._build_ui()
+        self.after(120, self._process_events)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_ui(self) -> None:
+        root = ttk.Frame(self, padding=14)
+        root.pack(fill="both", expand=True)
+
+        config_frame = ttk.LabelFrame(root, text="Configuracion", padding=10)
+        config_frame.pack(fill="x")
+
+        ttk.Label(config_frame, text="Dispositivo:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        ttk.Combobox(
+            config_frame,
+            textvariable=self.device_var,
+            values=("NPU", "CPU"),
+            state="readonly",
+            width=12,
+        ).grid(row=0, column=1, sticky="w", padx=4, pady=4)
+
+        ttk.Checkbutton(
+            config_frame,
+            text="Usar OpenVINO (requerido para NPU)",
+            variable=self.openvino_var,
+        ).grid(row=0, column=2, sticky="w", padx=4, pady=4)
+
+        ttk.Label(config_frame, text="Batch size:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(config_frame, textvariable=self.batch_var, width=14).grid(
+            row=1, column=1, sticky="w", padx=4, pady=4
+        )
+
+        ttk.Label(config_frame, text="Feature size:").grid(row=1, column=2, sticky="w", padx=4, pady=4)
+        ttk.Entry(config_frame, textvariable=self.feature_var, width=14).grid(
+            row=1, column=3, sticky="w", padx=4, pady=4
+        )
+
+        ttk.Label(config_frame, text="Capas:").grid(row=2, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(config_frame, textvariable=self.layers_var, width=14).grid(
+            row=2, column=1, sticky="w", padx=4, pady=4
+        )
+
+        ttk.Label(config_frame, text="Duracion (s, 0=sin limite):").grid(
+            row=2, column=2, sticky="w", padx=4, pady=4
+        )
+        ttk.Entry(config_frame, textvariable=self.duration_var, width=14).grid(
+            row=2, column=3, sticky="w", padx=4, pady=4
+        )
+
+        controls = ttk.Frame(root, padding=(0, 10, 0, 10))
+        controls.pack(fill="x")
+
+        self.start_btn = ttk.Button(controls, text="Iniciar", command=self._start_test)
+        self.start_btn.pack(side="left", padx=(0, 8))
+
+        self.stop_btn = ttk.Button(controls, text="Detener", command=self._stop_test, state="disabled")
+        self.stop_btn.pack(side="left")
+
+        ttk.Label(controls, textvariable=self.status_var).pack(side="left", padx=14)
+
+        metrics_frame = ttk.LabelFrame(root, text="Metricas", padding=10)
+        metrics_frame.pack(fill="x")
+
+        self._metric_row(metrics_frame, 0, "Iteraciones", self.iterations_var)
+        self._metric_row(metrics_frame, 1, "Throughput", self.throughput_var)
+        self._metric_row(metrics_frame, 2, "Latencia promedio", self.latency_var)
+        self._metric_row(metrics_frame, 3, "Tiempo transcurrido", self.elapsed_var)
+
+        log_frame = ttk.LabelFrame(root, text="Eventos", padding=10)
+        log_frame.pack(fill="both", expand=True, pady=(10, 0))
+
+        self.log_text = tk.Text(log_frame, height=13, wrap="word", state="disabled")
+        self.log_text.pack(fill="both", expand=True)
+
+    @staticmethod
+    def _metric_row(parent: ttk.Frame, row: int, label: str, value_var: tk.StringVar) -> None:
+        ttk.Label(parent, text=f"{label}:").grid(row=row, column=0, sticky="w", padx=4, pady=2)
+        ttk.Label(parent, textvariable=value_var).grid(row=row, column=1, sticky="w", padx=4, pady=2)
+
+    def _start_test(self) -> None:
+        try:
+            config = StressConfig(
+                device=self.device_var.get().strip().upper(),
+                batch_size=int(self.batch_var.get()),
+                feature_size=int(self.feature_var.get()),
+                layer_count=int(self.layers_var.get()),
+                target_seconds=int(self.duration_var.get()),
+                use_openvino=bool(self.openvino_var.get()),
+            )
+            config.validate()
+        except Exception as exc:
+            self._append_log("ERROR", f"Configuracion invalida: {exc}")
+            self.status_var.set("Configuracion invalida")
+            return
+
+        try:
+            self._engine.start(config, self._on_metrics, self._on_event)
+            self.start_btn.configure(state="disabled")
+            self.stop_btn.configure(state="normal")
+            self.status_var.set("Ejecutando...")
+        except Exception as exc:
+            self._append_log("ERROR", str(exc))
+            self.status_var.set("No se pudo iniciar")
+
+    def _stop_test(self) -> None:
+        self._engine.stop()
+        self.start_btn.configure(state="normal")
+        self.stop_btn.configure(state="disabled")
+        self.status_var.set("Detenido")
+
+    def _on_metrics(self, metrics: StressMetrics) -> None:
+        self._queue.put(("metrics", metrics))
+
+    def _on_event(self, event: EngineEvent) -> None:
+        self._queue.put(("event", event))
+
+    def _process_events(self) -> None:
+        while not self._queue.empty():
+            event_type, payload = self._queue.get_nowait()
+            if event_type == "metrics" and isinstance(payload, StressMetrics):
+                self.iterations_var.set(str(payload.iterations))
+                self.throughput_var.set(f"{payload.throughput_ops_per_second:,.2f} ops/s")
+                self.latency_var.set(f"{payload.average_latency_ms:,.2f} ms")
+                self.elapsed_var.set(f"{payload.elapsed_seconds:,.2f} s")
+            elif event_type == "event" and isinstance(payload, EngineEvent):
+                self._append_log(payload.level, payload.message)
+                if payload.level == "ERROR":
+                    self.status_var.set("Error")
+                    self.start_btn.configure(state="normal")
+                    self.stop_btn.configure(state="disabled")
+                elif payload.message == "Prueba finalizada.":
+                    self.status_var.set("Finalizado")
+                    self.start_btn.configure(state="normal")
+                    self.stop_btn.configure(state="disabled")
+
+        self.after(120, self._process_events)
+
+    def _append_log(self, level: str, message: str) -> None:
+        line = f"[{level}] {message}\n"
+        self._logger.info("%s %s", level, message)
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line)
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _on_close(self) -> None:
+        self._engine.stop()
+        self.destroy()
+

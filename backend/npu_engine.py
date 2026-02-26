@@ -9,6 +9,7 @@ from typing import Callable, Protocol
 import numpy as np
 
 from .config import EngineEvent, StressConfig, StressMetrics
+from .hardware_probe import detect_windows_npu_devices, has_amd_npu
 
 
 class InferenceRunner(Protocol):
@@ -58,14 +59,13 @@ class OpenVINORunner:
     def __init__(self, config: StressConfig) -> None:
         try:
             import openvino as ov
-            from openvino.runtime import opset13 as ops
         except ImportError as exc:
             raise RuntimeError(
                 "OpenVINO no esta instalado. Ejecuta: python -m pip install openvino"
             ) from exc
 
         self._ov = ov
-        self._ops = ops
+        self._ops = ov.opset13
         self._config = config
         self._rng = np.random.default_rng(42)
         self._input_data = self._rng.standard_normal(
@@ -76,9 +76,17 @@ class OpenVINORunner:
         available_devices = set(core.available_devices)
         if config.device not in available_devices:
             available = ", ".join(sorted(available_devices)) if available_devices else "ninguno"
+            extra_hint = ""
+            if config.device == "NPU":
+                system_npu_devices = detect_windows_npu_devices()
+                if has_amd_npu(system_npu_devices):
+                    extra_hint = (
+                        " Se detecto NPU AMD en Windows; este backend OpenVINO no la expone como NPU. "
+                        "Para AMD usa Ryzen AI Software (VitisAIExecutionProvider)."
+                    )
             raise RuntimeError(
                 f"El dispositivo {config.device} no esta disponible en OpenVINO. "
-                f"Dispositivos detectados: {available}."
+                f"Dispositivos detectados: {available}.{extra_hint}"
             )
 
         model = self._build_model()
@@ -206,4 +214,3 @@ class NPUStressEngine:
     @staticmethod
     def _emit_event(on_event: Callable[[EngineEvent], None], level: str, message: str) -> None:
         on_event(EngineEvent(level=level, message=message))
-

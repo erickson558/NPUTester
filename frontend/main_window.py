@@ -7,6 +7,7 @@ from pathlib import Path
 from tkinter import ttk
 
 from backend.config import EngineEvent, StressConfig, StressMetrics
+from backend.hardware_probe import detect_windows_npu_devices, has_amd_npu
 from backend.npu_engine import NPUStressEngine
 
 
@@ -40,8 +41,19 @@ class NPUTesterApp(tk.Tk):
         self.throughput_var = tk.StringVar(value="0.00 ops/s")
         self.latency_var = tk.StringVar(value="0.00 ms")
         self.elapsed_var = tk.StringVar(value="0.00 s")
+        self.detected_devices_var = tk.StringVar(value="Detectando...")
+
+        self._available_devices = self._detect_openvino_devices()
+        self._system_npu_devices = detect_windows_npu_devices()
+        self._has_amd_npu = has_amd_npu(self._system_npu_devices)
+        self._device_options = self._resolve_device_options()
+        if "NPU" not in self._device_options:
+            self.device_var.set("CPU")
+        if not self._available_devices:
+            self.openvino_var.set(False)
 
         self._build_ui()
+        self._report_device_status()
         self.after(120, self._process_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -53,19 +65,23 @@ class NPUTesterApp(tk.Tk):
         config_frame.pack(fill="x")
 
         ttk.Label(config_frame, text="Dispositivo:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
-        ttk.Combobox(
+        self.device_combo = ttk.Combobox(
             config_frame,
             textvariable=self.device_var,
-            values=("NPU", "CPU"),
+            values=self._device_options,
             state="readonly",
             width=12,
-        ).grid(row=0, column=1, sticky="w", padx=4, pady=4)
+        )
+        self.device_combo.grid(row=0, column=1, sticky="w", padx=4, pady=4)
 
         ttk.Checkbutton(
             config_frame,
             text="Usar OpenVINO (requerido para NPU)",
             variable=self.openvino_var,
         ).grid(row=0, column=2, sticky="w", padx=4, pady=4)
+        ttk.Label(config_frame, textvariable=self.detected_devices_var).grid(
+            row=0, column=3, sticky="w", padx=4, pady=4
+        )
 
         ttk.Label(config_frame, text="Batch size:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
         ttk.Entry(config_frame, textvariable=self.batch_var, width=14).grid(
@@ -98,6 +114,9 @@ class NPUTesterApp(tk.Tk):
         self.stop_btn = ttk.Button(controls, text="Detener", command=self._stop_test, state="disabled")
         self.stop_btn.pack(side="left")
 
+        self.exit_btn = ttk.Button(controls, text="Salir", command=self._on_close)
+        self.exit_btn.pack(side="right")
+
         ttk.Label(controls, textvariable=self.status_var).pack(side="left", padx=14)
 
         metrics_frame = ttk.LabelFrame(root, text="Metricas", padding=10)
@@ -114,20 +133,106 @@ class NPUTesterApp(tk.Tk):
         self.log_text = tk.Text(log_frame, height=13, wrap="word", state="disabled")
         self.log_text.pack(fill="both", expand=True)
 
+    def _detect_openvino_devices(self) -> list[str] | None:
+        try:
+            import openvino as ov
+
+            return list(ov.Core().available_devices)
+        except Exception as exc:
+            self._logger.warning("No se pudieron detectar dispositivos OpenVINO: %s", exc)
+            return None
+
+    def _resolve_device_options(self) -> tuple[str, ...]:
+        if self._available_devices is None:
+            return ("NPU", "CPU")
+        if "NPU" in self._available_devices:
+            return ("NPU", "CPU")
+        return ("CPU",)
+
+    def _report_device_status(self) -> None:
+        if self._available_devices is None:
+            self.detected_devices_var.set("Dispositivos OpenVINO: no disponible")
+            self._append_log(
+                "WARN",
+                "OpenVINO no esta disponible. Para NPU instala dependencias con requirements.txt.",
+            )
+            self._log_system_npu_devices()
+            return
+
+        label = ", ".join(self._available_devices) if self._available_devices else "ninguno"
+        self.detected_devices_var.set(f"Dispositivos OpenVINO: {label}")
+        if not self._available_devices:
+            self._append_log(
+                "WARN",
+                "OpenVINO cargo pero no detecto dispositivos. "
+                "Si estas usando el EXE, recompila con el build actualizado.",
+            )
+            self._log_system_npu_devices()
+            return
+        if "NPU" not in self._available_devices:
+            self._append_log(
+                "WARN",
+                f"No se detecto NPU en OpenVINO. Dispositivos actuales: {label}.",
+            )
+            if self._has_amd_npu:
+                self._append_log(
+                    "WARN",
+                    "Se detecto NPU AMD en Windows, pero OpenVINO no la expone como NPU utilizable. "
+                    "Para AMD usa Ryzen AI Software / VitisAIExecutionProvider.",
+                )
+        self._log_system_npu_devices()
+
+    def _log_system_npu_devices(self) -> None:
+        if not self._system_npu_devices:
+            return
+        for device in self._system_npu_devices:
+            vendor = device.manufacturer or "desconocido"
+            self._append_log("INFO", f"NPU del sistema detectada: {device.name} (Fabricante: {vendor})")
+
     @staticmethod
     def _metric_row(parent: ttk.Frame, row: int, label: str, value_var: tk.StringVar) -> None:
         ttk.Label(parent, text=f"{label}:").grid(row=row, column=0, sticky="w", padx=4, pady=2)
         ttk.Label(parent, textvariable=value_var).grid(row=row, column=1, sticky="w", padx=4, pady=2)
 
     def _start_test(self) -> None:
+        selected_device = self.device_var.get().strip().upper()
+        use_openvino = bool(self.openvino_var.get())
+
+        if selected_device == "NPU":
+            if not use_openvino:
+                self._append_log("ERROR", "NPU requiere OpenVINO activado.")
+                self.status_var.set("Configuracion invalida")
+                return
+            if self._available_devices is not None and "NPU" not in self._available_devices:
+                available = ", ".join(self._available_devices) if self._available_devices else "ninguno"
+                extra = (
+                    " Este equipo tiene NPU AMD; para usarla necesitas Ryzen AI Software (VitisAI)."
+                    if self._has_amd_npu
+                    else ""
+                )
+                self._append_log(
+                    "ERROR",
+                    f"NPU no disponible en este backend (OpenVINO). "
+                    f"Dispositivos detectados por OpenVINO: {available}.{extra}",
+                )
+                self.status_var.set("NPU no disponible")
+                return
+
+        if selected_device == "CPU" and use_openvino and not self._available_devices:
+            self._append_log(
+                "WARN",
+                "No hay dispositivos OpenVINO detectados. Se usara modo CPU con NumPy.",
+            )
+            use_openvino = False
+
         try:
             config = StressConfig(
-                device=self.device_var.get().strip().upper(),
+                device=selected_device,
                 batch_size=int(self.batch_var.get()),
                 feature_size=int(self.feature_var.get()),
                 layer_count=int(self.layers_var.get()),
                 target_seconds=int(self.duration_var.get()),
-                use_openvino=bool(self.openvino_var.get()),
+                use_openvino=use_openvino,
             )
             config.validate()
         except Exception as exc:
@@ -188,4 +293,3 @@ class NPUTesterApp(tk.Tk):
     def _on_close(self) -> None:
         self._engine.stop()
         self.destroy()
-
